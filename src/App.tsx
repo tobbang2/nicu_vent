@@ -2,12 +2,8 @@ import { useEffect } from 'react';
 import { AARReportModal } from './components/aar/AARReportModal';
 import { AbgaModal } from './components/AbgaModal';
 import { ChestXrayModal } from './components/modals/ChestXrayModal';
-import { ControlPanel } from './components/ControlPanel';
-import { HeaderBar } from './components/HeaderBar';
 import { IncubatorViewport } from './components/IncubatorViewport';
-import { PatientMonitorBar } from './components/PatientMonitorBar';
-import { SeeHintBanner } from './components/SeeHintBanner';
-import { WaveformPanel } from './components/WaveformPanel';
+import { ServoNScreen } from './components/ventilator/ServoNScreen';
 import { useVentilatorStore } from './store/useVentilatorStore';
 import { nicuAudioEngine } from './utils/nicuAudioEngine';
 
@@ -62,18 +58,12 @@ export default function App() {
   }, [sessionEpoch]);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#060b14] text-slate-100">
-      {/* Top Header Bar */}
-      <HeaderBar />
-
-      {/* Main Split Workspace: Left 70% Ventilator & Monitor + Right 30% Lightweight 3D Viewport */}
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0b0f14] text-slate-100">
+      {/* Main Split Workspace: Left 70% Getinge Servo-n UI + Right 30% Lightweight 3D Viewport */}
       <main className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        {/* Left 70%: 2D Ventilator & Monitor */}
+        {/* Left 70%: Getinge Servo-n Monitor & Controls */}
         <section className="flex min-h-0 w-full flex-1 flex-col lg:w-[70%] lg:flex-none">
-          <SeeHintBanner />
-          <PatientMonitorBar />
-          <WaveformPanel />
-          <ControlPanel />
+          <ServoNScreen />
         </section>
 
         {/* Right 30%: Lightweight 3D Incubator Viewport */}

@@ -41,20 +41,35 @@ const _loopMeta: PVLoopMeta = {
  * Float32Array buffers (zero per-frame heap allocations).
  */
 function buildPVLoopInto(phaseNorm: number, outP: Float32Array, outV: Float32Array, meta: PVLoopMeta): void {
-  const { settings, pathology, vitals } = useVentilatorStore.getState();
-  const { pip, peep, rr, ti } = settings;
+  const { ventMode, settings, pathology, vitals, suctionPhase } = useVentilatorStore.getState();
+  const { pcAbovePeep, peep, rr, ti } = settings;
   const { weightKg, compliance, resistance, leakRatio, ettObstruction } = pathology;
+
+  if (suctionPhase === 'suction') {
+    outP[0] = 0;
+    outV[0] = 0;
+    meta.pointCount = 1;
+    meta.activeCount = 1;
+    meta.peep = 0;
+    meta.endExpVol = 0;
+    meta.hasBirdsBeak = false;
+    meta.isSevereBeak = false;
+    meta.hasOpenLeak = false;
+    meta.cdyn = vitals.dynamicCompliance;
+    return;
+  }
 
   const cycleTime = 60 / Math.max(15, rr);
   const effectiveTi = Math.min(ti, cycleTime * 0.75);
   const tiFrac = clamp(effectiveTi / cycleTime, 0.15, 0.75);
 
   const tau = Math.max(0.03, compliance * weightKg * 0.001 * resistance);
-  const drivingP = Math.max(1, pip - peep);
+  const effectiveSetPip = ventMode === 'PRVC' ? vitals.regulatedPip : peep + pcAbovePeep;
+  const drivingP = Math.max(1, effectiveSetPip - peep);
   const fillFactor = 1 - Math.exp(-effectiveTi / tau);
   const vti = clamp(drivingP * (compliance * weightKg) * fillFactor, 0.5, MAX_VOLUME - 0.8);
 
-  const peakP = clamp(vitals.measuredPip || pip + ettObstruction * 17, peep + 2, MAX_PRESSURE - 0.5);
+  const peakP = clamp(vitals.measuredPip || effectiveSetPip + ettObstruction * 17, peep + 2, MAX_PRESSURE - 0.5);
   const dP = Math.max(2, peakP - peep);
 
   // Hysteresis width scales proportionally with airway resistance

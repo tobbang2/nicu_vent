@@ -7,13 +7,15 @@ export const SCENARIOS: Record<ScenarioId, ScenarioDefinition> = {
     shortLabel: 'RDS 초기 (29주/1.3kg)',
     gestationalAge: 'GA 29+2 wks · BW 1.30 kg',
     clinicalSummary:
-      '출생 직후 신생아 호흡곤란증후군(RDS) 환아. 초기 PEEP 4 / PIP 15 / FiO2 0.30 설정으로 폐포 허탈이 진행되며 저산소증(SpO2 저하)과 저환기(PaCO2 상승)가 동반됨.',
+      '출생 직후 신생아 호흡곤란증후군(RDS) 환아. 초기 PEEP 4 / PC above PEEP 11 (Ppeak 15) / O₂ conc. 30% 설정으로 폐포 허탈이 진행되며 저산소증(SpO2 저하)과 저환기(PaCO2 상승)가 동반됨.',
     initialSettings: {
-      pip: 15,
+      pcAbovePeep: 11,
       peep: 4,
       rr: 26,
       ti: 0.3,
       fio2: 0.3,
+      targetVtMl: 6.5,
+      upperPressureLimit: 35,
     },
     initialPathology: {
       weightKg: 1.3,
@@ -32,6 +34,7 @@ export const SCENARIOS: Record<ScenarioId, ScenarioDefinition> = {
       vtePerKgRange: [4.0, 6.0],
       maxPip: 28,
       expectedPeepRange: [6, 7],
+      expectedPcAbovePeepRange: [14, 15],
       expectedPipRange: [20, 22],
       requiredActions: [],
     },
@@ -40,12 +43,12 @@ export const SCENARIOS: Record<ScenarioId, ScenarioDefinition> = {
       title: '서팩턴트 효과 발현: 폐순응도 급상승',
       triggerDescription: '경과 45초(또는 SpO2 >= 90% 안정화 후 15초) 시점 폐순응도 0.55 → 1.15 급상승',
       seeModeCause:
-        '폐포 계면활성제(서팩턴트) 효과로 폐순응도가 0.55에서 1.15로 급격히 호전되면서 기존 PIP 설정으로 인해 VTe가 7.5 mL/kg를 초과했습니다.',
+        '폐포 계면활성제(서팩턴트) 효과로 폐순응도가 0.55에서 1.15로 급격히 호전되면서 기존 PC above PEEP 설정으로 인해 VTe가 7.5 mL/kg를 초과했습니다.',
       seeModeRecommendation:
-        '용적손상(Volutrauma) 방지를 위해 즉시 PIP를 하향(Weaning, 목표 VTe 4.0~6.0 mL/kg)하고 SpO2 90~95%에 맞춰 FiO2를 감량하세요.',
+        '용적손상(Volutrauma) 방지를 위해 즉시 PC above PEEP를 하향(Weaning, 목표 VTe 4.0~6.0 mL/kg)하고 SpO2 90~95%에 맞춰 O₂ conc.(FiO2)를 감량하세요.',
     },
     clinicalRationale:
-      'RDS에서는 PEEP을 6~7 cmH2O로 올려 폐포를 재개방하고 초기 VTe 4~6 mL/kg를 확보해야 합니다. 이후 서팩턴트 효과가 발현되어 폐순응도가 급상승하면 즉시 PIP를 감량(Weaning)하여 용적손상(Volutrauma)을 막고, SpO2 90~95% 목표에 맞춰 FiO2를 낮춰 미숙아 망막병증(ROP)을 예방해야 합니다.',
+      'RDS 초기에는 PEEP 6~7 cmH2O, PC above PEEP 14~15 cmH2O(Ppeak 20~22)로 폐포를 재개방하고 VTe 4~6 mL/kg를 확보해야 합니다. 이후 서팩턴트 효과가 발현되어 폐순응도가 급상승하면 즉시 PC above PEEP를 감량(Weaning)하여 용적손상(Volutrauma)을 막고, SpO2 90~95% 목표에 맞춰 O₂ conc.(FiO2)를 낮춰 미숙아 망막병증(ROP)을 예방해야 합니다.',
   },
   ett_obstruction: {
     id: 'ett_obstruction',
@@ -55,11 +58,13 @@ export const SCENARIOS: Record<ScenarioId, ScenarioDefinition> = {
     clinicalSummary:
       '인공호흡기 유지 중 점액 분비물 및 튜브 꼬임으로 기도저항이 급증(330 cmH2O/L/s)함. HIGH PIP 알람(>32 cmH2O)과 VTe 급감(<2 mL/kg)이 발생함.',
     initialSettings: {
-      pip: 18,
+      pcAbovePeep: 12,
       peep: 6,
       rr: 42,
       ti: 0.2,
       fio2: 0.4,
+      targetVtMl: 10.5,
+      upperPressureLimit: 35,
     },
     initialPathology: {
       weightKg: 2.1,
@@ -86,10 +91,10 @@ export const SCENARIOS: Record<ScenarioId, ScenarioDefinition> = {
       seeModeCause:
         '하부 기도의 끈적한 점액 분비물이 ETT 내부로 이동하면서 기도 폐쇄율(90%)과 기도저항이 다시 급상승해 HIGH PIP 경보가 울렸습니다.',
       seeModeRecommendation:
-        '호흡기 PIP를 올리지 말고 즉시 [ETT 흡인]을 재시행하여 점액전을 제거하세요.',
+        'PC above PEEP를 올리지 말고 즉시 [Suction Support]로 ETT 카테터 흡인을 재시행하여 점액전을 제거하세요.',
     },
     clinicalRationale:
-      '압력제한 환기(PCV)에서 기도저항 상승과 ETT 폐쇄가 발생하면, 호흡기 설정 압력을 무리하게 올리기 전에 [튜브 위치·꼬임 확인]과 [ETT 흡인]으로 분비물을 제거해야 합니다. 초기 호전 후에도 잔여 분비물 이동으로 재폐쇄가 흔하므로 파형·Measured PIP를 지속 감시해 신속히 재흡인해야 합니다.',
+      '압력제한 환기(PC)에서 기도저항 상승과 ETT 폐쇄가 발생하면, PC above PEEP를 무리하게 올리기 전에 [병동 처치 → 튜브 위치·꼬임 확인]과 [Suction Support](전산소화-흡인-후산소화)로 분비물을 제거해야 합니다. 초기 호전 후에도 잔여 분비물 이동으로 재폐쇄가 흔하므로 파형·Ppeak를 지속 감시해 신속히 재흡인해야 합니다.',
   },
   pneumothorax_leak: {
     id: 'pneumothorax_leak',
@@ -99,11 +104,13 @@ export const SCENARIOS: Record<ScenarioId, ScenarioDefinition> = {
     clinicalSummary:
       '갑작스러운 우측 긴장성 기흉 발생. 폐순응도 급감(0.45)과 단락률 급증(0.48)으로 SpO2가 76%대까지 떨어지며 신생아 저산소성 서맥이 진행 중임.',
     initialSettings: {
-      pip: 17,
+      pcAbovePeep: 13,
       peep: 4,
       rr: 32,
       ti: 0.35,
       fio2: 0.31,
+      targetVtMl: 15.5,
+      upperPressureLimit: 35,
     },
     initialPathology: {
       weightKg: 3.1,
@@ -130,10 +137,10 @@ export const SCENARIOS: Record<ScenarioId, ScenarioDefinition> = {
       seeModeCause:
         '바늘 감압 후 환아의 움직임으로 입술 고정 테이프가 풀리며 ETT가 밖으로 미끄러져 심한 누출(55%)과 VTe·etCO2 급락이 발생했습니다.',
       seeModeRecommendation:
-        '먼저 [튜브 위치·꼬임 확인]으로 이탈을 확인한 뒤 즉시 [재삽관/고정]을 시행하여 튜브 깊이를 재고정하세요.',
+        '먼저 [병동 처치 → 튜브 위치·꼬임 확인]으로 이탈을 확인한 뒤 즉시 [튜브 재고정/재삽관]을 시행하여 튜브 깊이를 재고정하세요.',
     },
     clinicalRationale:
-      '긴장성 기흉에서는 즉각적인 [바늘/흉관 감압]이 최우선 응급 처치입니다. 감압 후 순응도가 회복되면 과팽창을 막기 위해 PIP/FiO2를 조정해야 하며, 환아 움직임으로 인한 ETT 미끄러짐·누출 발생 시 [튜브 위치·꼬임 확인] 후 [재삽관/고정]으로 기도를 재확보해야 합니다.',
+      '긴장성 기흉에서는 즉각적인 [병동 처치 → 바늘/흉관 감압]이 최우선 응급 처치입니다. 감압 후 순응도가 회복되면 과팽창을 막기 위해 PC above PEEP·O₂ conc.를 조정해야 하며, 환아 움직임으로 인한 ETT 미끄러짐·누출 발생 시 [튜브 위치·꼬임 확인] 후 [튜브 재고정/재삽관]으로 기도를 재확보해야 합니다.',
   },
 };
 

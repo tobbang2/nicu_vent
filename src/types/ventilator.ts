@@ -1,5 +1,7 @@
 export type ScenarioId = 'rds_initial' | 'ett_obstruction' | 'pneumothorax_leak';
 
+export type VentilationMode = 'PC' | 'PRVC';
+
 export type LearningMode = 'SEE' | 'HIDE';
 
 export type PneumothoraxSide = 'none' | 'left' | 'right';
@@ -19,7 +21,8 @@ export type AlarmType =
   | 'HIGH_VTE'
   | 'LOW_SPO2'
   | 'BRADYCARDIA'
-  | 'ABNORMAL_ETCO2';
+  | 'ABNORMAL_ETCO2'
+  | 'PRVC_PRESSURE_LIMITED';
 
 export type AlarmPriority = 'high' | 'medium' | 'none';
 
@@ -33,7 +36,8 @@ export type MediumPriorityAlarmKey =
   | 'SPO2_LOW'
   | 'HIGH_PIP_WARN'
   | 'HIGH_VTE'
-  | 'ETCO2_ABNORMAL';
+  | 'ETCO2_ABNORMAL'
+  | 'PRVC_PRESSURE_LIMITED';
 
 export interface EvaluatedAlarms {
   activeAlarms: AlarmType[];
@@ -43,11 +47,13 @@ export interface EvaluatedAlarms {
   priority: AlarmPriority;
 }
 
+export type SuctionSupportPhase = 'idle' | 'pre_o2' | 'suction' | 'post_o2';
+
 export type CameraPreset = 'overview' | 'ventilator' | 'incubator';
 
 export interface VentilatorSettings {
-  /** Peak Inspiratory Pressure (10 ~ 40 cmH2O) */
-  pip: number;
+  /** Pressure Control above PEEP / Driving Pressure ΔP (5 ~ 32 cmH2O) */
+  pcAbovePeep: number;
   /** Positive End-Expiratory Pressure (3 ~ 12 cmH2O) */
   peep: number;
   /** Respiratory Rate (15 ~ 80 /min) */
@@ -56,6 +62,10 @@ export interface VentilatorSettings {
   ti: number;
   /** Fraction of Inspired Oxygen (0.21 ~ 1.00) */
   fio2: number;
+  /** PRVC Target Tidal Volume (2.0 ~ 40.0 mL, 0.5 mL step) */
+  targetVtMl: number;
+  /** Upper Pressure Limit / Pmax (20 ~ 40 cmH2O, default 35; PRVC max PIP = Pmax - 5) */
+  upperPressureLimit: number;
 }
 
 export interface PathologyState {
@@ -99,6 +109,10 @@ export interface PhysiologyVitals {
   asynchronyIntensity: number;
   /** Dynamic compliance: VTe / max(1, measuredPip - peep) (mL/cmH2O) */
   dynamicCompliance: number;
+  /** PRVC auto-regulated inspiratory pressure currently applied (cmH2O) */
+  regulatedPip: number;
+  /** Whether PRVC hit upper pressure limit while VTe remained below target VT */
+  isPrvcPressureLimited: boolean;
 }
 
 export interface ClinicalLogEntry {
@@ -130,7 +144,11 @@ export interface SessionVitalSample {
   ph: number;
   fio2: number;
   pipSetting: number;
+  pcAbovePeepSetting: number;
   peepSetting: number;
+  ventMode: VentilationMode;
+  targetVtMlPerKg: number;
+  regulatedPip: number;
   activeAlarms: AlarmType[];
   hasAnyPriorityAlarm: boolean;
 }
@@ -184,6 +202,7 @@ export interface ScenarioTargets {
   vtePerKgRange: [number, number];
   maxPip: number;
   expectedPeepRange?: [number, number];
+  expectedPcAbovePeepRange?: [number, number];
   expectedPipRange?: [number, number];
   requiredActions: ClinicalActionType[];
 }

@@ -53,7 +53,8 @@ export function getPriorityFromVitals(vitals: PhysiologyVitals): AlarmPriority {
     (vitals.measuredPip >= 28 && vitals.measuredPip <= 32) ||
     vitals.vtePerKg > 7.5 ||
     vitals.etco2 < 30 ||
-    vitals.etco2 > 60;
+    vitals.etco2 > 60 ||
+    vitals.isPrvcPressureLimited;
 
   return isMedium ? 'medium' : 'none';
 }

@@ -16,6 +16,8 @@ import {
   SessionActionRecord,
   SessionHistory,
   SessionVitalSample,
+  SuctionSupportPhase,
+  VentilationMode,
   VentilatorSettings,
 } from '../types/ventilator';
 import { evaluateAarSession } from '../utils/aarEvaluator';
@@ -23,9 +25,11 @@ import { nicuAudioEngine } from '../utils/nicuAudioEngine';
 import {
   clamp,
   computeAsynchronyIntensity,
+  computePrvcNextBreath,
   computeRetractionSeverity,
   computeTargetVitals,
   evaluateDetailedAlarms,
+  getEffectiveSetPip,
   lerp,
   stepPhysiology,
 } from '../utils/physiologyEngine';
@@ -39,6 +43,7 @@ const MAX_SESSION_SAMPLES = 1800; // 30 minutes at 1 Hz sliding window
 
 interface VentilatorStore {
   scenarioId: ScenarioId;
+  ventMode: VentilationMode;
   learningMode: LearningMode;
   sessionEpoch: number;
   isRunning: boolean;
@@ -46,12 +51,22 @@ interface VentilatorStore {
   settings: VentilatorSettings;
   pathology: PathologyState;
   vitals: PhysiologyVitals;
+  prvcBreathElapsedSec: number;
+  prvcLimitedConsecutiveBreaths: number;
+  prvcAutoWeanedSurfactant: boolean;
+  activeDialKey: keyof VentilatorSettings | null;
+  pendingDialDisplay: number | null;
+  isModeSelectorOpen: boolean;
   activeAlarms: AlarmType[];
   alarmPriorities: Partial<Record<AlarmType, 'high' | 'medium'>>;
   highPriorityKeys: HighPriorityAlarmKey[];
   alarmPriority: AlarmPriority;
   pulseToneEnabled: boolean;
   audioPauseRemainingSec: number;
+  o2BoostRemainingSec: number;
+  suctionPhase: SuctionSupportPhase;
+  suctionPhaseRemainingSec: number;
+  instantApplyMode: boolean;
   cameraPreset: CameraPreset;
   isLowPower2DMode: boolean;
   webglContextLost: boolean;
@@ -76,9 +91,21 @@ interface VentilatorStore {
 
   selectScenario: (id: ScenarioId) => void;
   resetScenario: () => void;
+  setVentMode: (mode: VentilationMode) => void;
+  openModeSelector: () => void;
+  closeModeSelector: () => void;
+  setActiveDialSelection: (key: keyof VentilatorSettings | null, pendingDisplay: number | null) => void;
+  setPendingDialDisplay: (pendingDisplay: number | null) => void;
   setLearningMode: (mode: LearningMode) => void;
   togglePulseTone: () => void;
   toggleAudioPause: () => void;
+  toggleO2Boost: () => void;
+  startSuctionSupport: () => void;
+  advanceToSuctionPhase: () => void;
+  executeSuctionCatheter: () => void;
+  reconnectSuctionCircuit: () => void;
+  cancelSuctionSupport: () => void;
+  setInstantApplyMode: (enabled: boolean) => void;
   setCameraPreset: (preset: CameraPreset) => void;
   setLowPower2DMode: (enabled: boolean) => void;
   toggleLowPower2DMode: () => void;
@@ -98,6 +125,8 @@ function makeSample(
   timestampSec: number,
   vitals: PhysiologyVitals,
   settings: VentilatorSettings,
+  weightKg: number,
+  ventMode: VentilationMode,
   activeAlarms: AlarmType[],
   priority: AlarmPriority
 ): SessionVitalSample {
@@ -110,8 +139,12 @@ function makeSample(
     hr: vitals.hr,
     ph: vitals.ph,
     fio2: settings.fio2,
-    pipSetting: settings.pip,
+    pipSetting: getEffectiveSetPip(settings, ventMode, vitals.regulatedPip),
+    pcAbovePeepSetting: settings.pcAbovePeep,
     peepSetting: settings.peep,
+    ventMode,
+    targetVtMlPerKg: Number((settings.targetVtMl / Math.max(0.1, weightKg)).toFixed(2)),
+    regulatedPip: vitals.regulatedPip,
     activeAlarms: [...activeAlarms],
     hasAnyPriorityAlarm: priority !== 'none',
   };
@@ -130,40 +163,69 @@ function makeLog(
   };
 }
 
+export function computeEffectiveFio2(
+  baseFio2: number,
+  o2BoostRemainingSec: number,
+  suctionPhase: SuctionSupportPhase
+): number {
+  const boostActive =
+    o2BoostRemainingSec > 0 || suctionPhase === 'pre_o2' || suctionPhase === 'post_o2';
+  return boostActive ? Number(clamp(baseFio2 + 0.2, 0.21, 1.0).toFixed(2)) : baseFio2;
+}
+
 function createInitialState(scenarioId: ScenarioId, learningMode: LearningMode = 'SEE') {
   const scenario = SCENARIOS[scenarioId];
-  const settings: VentilatorSettings = { ...scenario.initialSettings };
+  const initialTargetVtMl = Number(
+    clamp(Math.round(scenario.initialPathology.weightKg * 5.0 * 2) / 2, 2.0, 40.0).toFixed(1)
+  );
+  const settings: VentilatorSettings = {
+    ...scenario.initialSettings,
+    targetVtMl: initialTargetVtMl,
+    upperPressureLimit: scenario.initialSettings.upperPressureLimit ?? 35,
+  };
   const pathology: PathologyState = {
     ...scenario.initialPathology,
     retractionSeverity: computeRetractionSeverity(
-      scenario.initialSettings,
+      settings,
       scenario.initialPathology
     ),
   };
-  const vitals = computeTargetVitals(settings, pathology);
-  const evaluated = evaluateDetailedAlarms(vitals, pathology);
+  const vitals = computeTargetVitals(settings, pathology, { ventMode: 'PC' });
+  const evaluated = evaluateDetailedAlarms(vitals, pathology, false);
 
   const initialSample = makeSample(
     0,
     vitals,
     settings,
+    pathology.weightKg,
+    'PC',
     evaluated.activeAlarms,
     evaluated.priority
   );
 
   return {
     scenarioId,
+    ventMode: 'PC' as VentilationMode,
     learningMode,
     isRunning: true,
     elapsedSec: 0,
     settings,
     pathology,
     vitals,
+    prvcBreathElapsedSec: 0,
+    prvcLimitedConsecutiveBreaths: 0,
+    prvcAutoWeanedSurfactant: false,
+    activeDialKey: null as keyof VentilatorSettings | null,
+    pendingDialDisplay: null as number | null,
+    isModeSelectorOpen: false,
     activeAlarms: evaluated.activeAlarms,
     alarmPriorities: evaluated.alarmPriorities,
     highPriorityKeys: evaluated.highPriorityKeys,
     alarmPriority: evaluated.priority,
     audioPauseRemainingSec: 0,
+    o2BoostRemainingSec: 0,
+    suctionPhase: 'idle' as SuctionSupportPhase,
+    suctionPhaseRemainingSec: 0,
     actionCooldownUntilMs: 0,
     activeActionLabel: null as string | null,
     performedActions: [] as PerformedActionRecord[],
@@ -192,6 +254,7 @@ export const useVentilatorStore = create<VentilatorStore>((set, get) => ({
   ...createInitialState('rds_initial', 'SEE'),
   sessionEpoch: 0,
   pulseToneEnabled: true,
+  instantApplyMode: false,
   cameraPreset: 'overview',
   isLowPower2DMode: false,
   webglContextLost: false,
@@ -215,6 +278,84 @@ export const useVentilatorStore = create<VentilatorStore>((set, get) => ({
     set({
       ...createInitialState(scenarioId, learningMode),
       sessionEpoch: sessionEpoch + 1,
+    });
+  },
+
+  openModeSelector: () => {
+    nicuAudioEngine.unlock();
+    set({ isModeSelectorOpen: true });
+  },
+
+  closeModeSelector: () => {
+    set({ isModeSelectorOpen: false });
+  },
+
+  setActiveDialSelection: (key, pendingDisplay) => {
+    set({ activeDialKey: key, pendingDialDisplay: pendingDisplay });
+  },
+
+  setPendingDialDisplay: (pendingDisplay) => {
+    set({ pendingDialDisplay: pendingDisplay });
+  },
+
+  setVentMode: (mode) => {
+    nicuAudioEngine.unlock();
+    set((state) => {
+      if (state.ventMode === mode) {
+        return { isModeSelectorOpen: false };
+      }
+
+      if (mode === 'PRVC') {
+        const minAllowed = state.settings.peep + 3;
+        const maxAllowed = Math.max(minAllowed, state.settings.upperPressureLimit - 5);
+        // Safe Test Breath at PEEP + 5 cmH2O
+        const testBreathPip = Number(clamp(state.settings.peep + 5, minAllowed, maxAllowed).toFixed(1));
+        const clearPcKey = state.activeDialKey === 'pcAbovePeep';
+        return {
+          ventMode: 'PRVC',
+          isModeSelectorOpen: false,
+          prvcBreathElapsedSec: 0,
+          prvcLimitedConsecutiveBreaths: 0,
+          ...(clearPcKey ? { activeDialKey: null, pendingDialDisplay: null } : {}),
+          vitals: {
+            ...state.vitals,
+            regulatedPip: testBreathPip,
+            isPrvcPressureLimited: false,
+          },
+          logs: [
+            makeLog(
+              state.elapsedSec,
+              'setting',
+              `환기 모드 전환: PRVC (Test Breath ${testBreathPip.toFixed(1)} cmH2O · 목표 VT ${state.settings.targetVtMl.toFixed(1)} mL · Pmax ${state.settings.upperPressureLimit})`
+            ),
+            ...state.logs.slice(0, 49),
+          ],
+        };
+      }
+
+      const pcPip = getEffectiveSetPip(state.settings, 'PC');
+      const clearPrvcKey =
+        state.activeDialKey === 'targetVtMl' || state.activeDialKey === 'upperPressureLimit';
+      return {
+        ventMode: 'PC',
+        isModeSelectorOpen: false,
+        prvcBreathElapsedSec: 0,
+        prvcLimitedConsecutiveBreaths: 0,
+        ...(clearPrvcKey ? { activeDialKey: null, pendingDialDisplay: null } : {}),
+        vitals: {
+          ...state.vitals,
+          regulatedPip: pcPip,
+          isPrvcPressureLimited: false,
+        },
+        logs: [
+          makeLog(
+            state.elapsedSec,
+            'setting',
+            `환기 모드 전환: PC (PEEP ${state.settings.peep} + PC above PEEP ${state.settings.pcAbovePeep} = ${pcPip} cmH2O)`
+          ),
+          ...state.logs.slice(0, 49),
+        ],
+      };
     });
   },
 
@@ -259,6 +400,143 @@ export const useVentilatorStore = create<VentilatorStore>((set, get) => ({
     });
   },
 
+  setInstantApplyMode: (enabled) => {
+    set((state) => ({
+      instantApplyMode: enabled,
+      logs: [
+        makeLog(
+          state.elapsedSec,
+          'system',
+          enabled ? '조작 방식 전환: 즉시 적용 모드' : '조작 방식 전환: Servo-n 2단계 다이얼 확정 모드'
+        ),
+        ...state.logs.slice(0, 49),
+      ],
+    }));
+  },
+
+  toggleO2Boost: () => {
+    nicuAudioEngine.unlock();
+    set((state) => {
+      if (state.o2BoostRemainingSec > 0) {
+        return {
+          o2BoostRemainingSec: 0,
+          logs: [
+            makeLog(state.elapsedSec, 'setting', `O₂ Boost 취소 — 설정 FiO2(${Math.round(state.settings.fio2 * 100)}%) 복귀`),
+            ...state.logs.slice(0, 49),
+          ],
+        };
+      }
+      const boosted = Math.round(clamp(state.settings.fio2 + 0.2, 0.21, 1.0) * 100);
+      return {
+        o2BoostRemainingSec: 60,
+        logs: [
+          makeLog(state.elapsedSec, 'setting', `O₂ Boost 60s 시작 — 전달 산소 ${boosted}% (+20%)`),
+          ...state.logs.slice(0, 49),
+        ],
+      };
+    });
+  },
+
+  startSuctionSupport: () => {
+    nicuAudioEngine.unlock();
+    set((state) => {
+      if (state.suctionPhase !== 'idle') {
+        return {
+          suctionPhase: 'idle',
+          suctionPhaseRemainingSec: 0,
+          logs: [
+            makeLog(state.elapsedSec, 'action', 'Suction Support 시퀀스 종료/취소'),
+            ...state.logs.slice(0, 49),
+          ],
+        };
+      }
+      const boosted = Math.round(clamp(state.settings.fio2 + 0.2, 0.21, 1.0) * 100);
+      return {
+        suctionPhase: 'pre_o2',
+        suctionPhaseRemainingSec: 30,
+        logs: [
+          makeLog(state.elapsedSec, 'action', `Suction Support 1단계(Pre-O₂ 30s) 시작 — 전달 산소 ${boosted}%`),
+          ...state.logs.slice(0, 49),
+        ],
+      };
+    });
+  },
+
+  advanceToSuctionPhase: () => {
+    nicuAudioEngine.unlock();
+    nicuAudioEngine.silenceAlarms();
+    set((state) => {
+      if (state.suctionPhase !== 'pre_o2') return state;
+      return {
+        suctionPhase: 'suction',
+        suctionPhaseRemainingSec: 30,
+        logs: [
+          makeLog(state.elapsedSec, 'action', 'Suction Support 2단계(흡인 개방 30s) — 회로 분리 및 알람 일시 억제'),
+          ...state.logs.slice(0, 49),
+        ],
+      };
+    });
+  },
+
+  executeSuctionCatheter: () => {
+    const state = get();
+    if (state.suctionPhase !== 'suction') return;
+    get().performClinicalAction('ett_suction');
+    nicuAudioEngine.resetAlarmCadence();
+    set((s) => ({
+      suctionPhase: 'post_o2',
+      suctionPhaseRemainingSec: 30,
+      logs: [
+        makeLog(s.elapsedSec, 'action', 'Suction Support 3단계(Post-O₂ 30s) — 회로 재연결 및 고농도 산소 회복'),
+        ...s.logs.slice(0, 49),
+      ],
+    }));
+  },
+
+  reconnectSuctionCircuit: () => {
+    nicuAudioEngine.unlock();
+    nicuAudioEngine.resetAlarmCadence();
+    set((state) => {
+      if (state.suctionPhase === 'suction') {
+        return {
+          suctionPhase: 'post_o2',
+          suctionPhaseRemainingSec: 30,
+          logs: [
+            makeLog(state.elapsedSec, 'action', '회로 재연결 — Suction Support 3단계(Post-O₂ 30s) 시작'),
+            ...state.logs.slice(0, 49),
+          ],
+        };
+      }
+      if (state.suctionPhase === 'post_o2') {
+        return {
+          suctionPhase: 'idle',
+          suctionPhaseRemainingSec: 0,
+          logs: [
+            makeLog(state.elapsedSec, 'action', 'Post-O₂ 완료 — 기본 FiO2 설정으로 복귀'),
+            ...state.logs.slice(0, 49),
+          ],
+        };
+      }
+      return state;
+    });
+  },
+
+  cancelSuctionSupport: () => {
+    nicuAudioEngine.unlock();
+    nicuAudioEngine.resetAlarmCadence();
+    set((state) => {
+      if (state.suctionPhase === 'idle') return state;
+      return {
+        suctionPhase: 'idle',
+        suctionPhaseRemainingSec: 0,
+        logs: [
+          makeLog(state.elapsedSec, 'action', 'Suction Support 중단 — 기본 환기 복귀'),
+          ...state.logs.slice(0, 49),
+        ],
+      };
+    });
+  },
+
   setCameraPreset: (preset) => {
     set({ cameraPreset: preset });
   },
@@ -292,8 +570,8 @@ export const useVentilatorStore = create<VentilatorStore>((set, get) => ({
     set((state) => {
       let value = rawValue;
       switch (key) {
-        case 'pip':
-          value = Math.round(clamp(rawValue, 10, 40));
+        case 'pcAbovePeep':
+          value = Math.round(clamp(rawValue, 5, 32));
           break;
         case 'peep':
           value = Math.round(clamp(rawValue, 3, 12));
@@ -307,19 +585,45 @@ export const useVentilatorStore = create<VentilatorStore>((set, get) => ({
         case 'fio2':
           value = Number(clamp(rawValue, 0.21, 1.0).toFixed(2));
           break;
+        case 'targetVtMl':
+          value = Number((Math.round(clamp(rawValue, 2.0, 40.0) * 2) / 2).toFixed(1));
+          break;
+        case 'upperPressureLimit':
+          value = Math.round(clamp(rawValue, 20, 40));
+          break;
       }
 
       const oldValue = state.settings[key];
       if (oldValue === value) return state;
 
       const nextSettings = { ...state.settings, [key]: value };
+      const effectiveSetPip = getEffectiveSetPip(
+        nextSettings,
+        state.ventMode,
+        state.vitals.regulatedPip
+      );
       const labelMap: Record<keyof VentilatorSettings, string> = {
-        pip: `PIP ${value} cmH2O`,
-        peep: `PEEP ${value} cmH2O`,
+        pcAbovePeep: `PC above PEEP ${value} cmH2O (Ppeak ${effectiveSetPip})`,
+        peep: `PEEP ${value} cmH2O (Ppeak ${effectiveSetPip.toFixed(1)})`,
         rr: `RR ${value} /min`,
         ti: `Ti ${value.toFixed(2)} s`,
-        fio2: `FiO2 ${Math.round(value * 100)}%`,
+        fio2: `O₂ conc. ${Math.round(value * 100)}%`,
+        targetVtMl: `VT ${value.toFixed(1)} mL (${(value / state.pathology.weightKg).toFixed(1)} mL/kg)`,
+        upperPressureLimit: `Pmax ${value} cmH2O (PRVC 상한 ${value - 5} cmH2O)`,
       };
+
+      let nextVitals = state.vitals;
+      if (state.ventMode === 'PRVC' && (key === 'peep' || key === 'upperPressureLimit')) {
+        const minAllowed = nextSettings.peep + 3;
+        const maxAllowed = Math.max(minAllowed, nextSettings.upperPressureLimit - 5);
+        const clampedPip = Number(clamp(state.vitals.regulatedPip, minAllowed, maxAllowed).toFixed(1));
+        if (clampedPip !== state.vitals.regulatedPip) {
+          nextVitals = {
+            ...state.vitals,
+            regulatedPip: clampedPip,
+          };
+        }
+      }
 
       const nextHistory: SessionHistory = {
         ...state.sessionHistory,
@@ -335,21 +639,22 @@ export const useVentilatorStore = create<VentilatorStore>((set, get) => ({
         ],
       };
 
-      // Check if PIP weaning resolved the RDS surfactant surge event
+      // Check if PC above PEEP weaning resolved the RDS surfactant surge event
       let nextActiveEvent = state.activeClinicalEvent;
       if (
+        state.ventMode === 'PC' &&
         state.scenarioId === 'rds_initial' &&
-        key === 'pip' &&
-        value < oldValue &&
+        (key === 'pcAbovePeep' || key === 'peep') &&
+        effectiveSetPip < getEffectiveSetPip(state.settings, state.ventMode, state.vitals.regulatedPip) &&
         state.activeClinicalEvent?.id === 'surfactant_surge' &&
         state.activeClinicalEvent.resolvedAtSec === null
       ) {
         const projected = computeTargetVitals(nextSettings, state.pathology);
-        if (projected.vtePerKg <= 6.5 || value <= 16) {
+        if (projected.vtePerKg <= 6.5 || effectiveSetPip <= 16) {
           const resolvedEvent: ClinicalEventRecord = {
             ...state.activeClinicalEvent,
             resolvedAtSec: state.elapsedSec,
-            resolutionNote: `PIP ${value} cmH2O 감량으로 VTe 정상화`,
+            resolutionNote: `PC above PEEP ${nextSettings.pcAbovePeep} (Ppeak ${effectiveSetPip} cmH2O) 감량으로 VTe 정상화`,
           };
           nextActiveEvent = resolvedEvent;
           nextHistory.events = nextHistory.events.map((ev) =>
@@ -360,10 +665,11 @@ export const useVentilatorStore = create<VentilatorStore>((set, get) => ({
 
       return {
         settings: nextSettings,
+        vitals: nextVitals,
         activeClinicalEvent: nextActiveEvent,
         sessionHistory: nextHistory,
         logs: [
-          makeLog(state.elapsedSec, 'setting', `설정 변경: ${labelMap[key]}`),
+          makeLog(state.elapsedSec, 'setting', `설정 확정: ${labelMap[key]}`),
           ...state.logs.slice(0, 49),
         ],
       };
@@ -475,13 +781,125 @@ export const useVentilatorStore = create<VentilatorStore>((set, get) => ({
       nextPathology.retractionSeverity = nextRetraction;
     }
 
-    // 2. Step physiology & evaluate IEC 60601-1-8 alarms
-    const nextVitals = stepPhysiology(state.vitals, state.settings, nextPathology, dt);
-    const evaluated = evaluateDetailedAlarms(nextVitals, nextPathology);
+    // 1.5 O2 Boost & Suction Support 3-phase sequence timers
+    let nextO2BoostRemaining = Math.max(0, state.o2BoostRemainingSec - dt);
+    if (state.o2BoostRemainingSec > 0 && nextO2BoostRemaining === 0) {
+      extraLogs.push(
+        makeLog(nextElapsed, 'setting', `O₂ Boost 60s 완료 — 설정 FiO2(${Math.round(state.settings.fio2 * 100)}%) 복귀`)
+      );
+    }
+
+    let nextSuctionPhase = state.suctionPhase;
+    let nextSuctionRemaining = Math.max(0, state.suctionPhaseRemainingSec - dt);
+    if (nextSuctionPhase !== 'idle' && nextSuctionRemaining === 0) {
+      if (nextSuctionPhase === 'pre_o2') {
+        nextSuctionPhase = 'suction';
+        nextSuctionRemaining = 30;
+        nicuAudioEngine.silenceAlarms();
+        extraLogs.push(
+          makeLog(nextElapsed, 'action', 'Pre-O₂ 완료 → 2단계(흡인 개방 30s) 자동 전환 (알람 일시 억제)')
+        );
+      } else if (nextSuctionPhase === 'suction') {
+        nextSuctionPhase = 'post_o2';
+        nextSuctionRemaining = 30;
+        nicuAudioEngine.resetAlarmCadence();
+        extraLogs.push(
+          makeLog(nextElapsed, 'action', '흡인 개방 30s 만료 → 3단계(Post-O₂ 30s) 회로 자동 재연결')
+        );
+      } else if (nextSuctionPhase === 'post_o2') {
+        nextSuctionPhase = 'idle';
+        nextSuctionRemaining = 0;
+        extraLogs.push(
+          makeLog(nextElapsed, 'action', `Post-O₂ 30s 완료 — 원래 FiO2(${Math.round(state.settings.fio2 * 100)}%) 복귀`)
+        );
+      }
+    }
+
+    const effectiveDeliveredFio2 = computeEffectiveFio2(
+      state.settings.fio2,
+      nextO2BoostRemaining,
+      nextSuctionPhase
+    );
+    const effectiveSettings: VentilatorSettings = {
+      ...state.settings,
+      fio2: effectiveDeliveredFio2,
+    };
+
+    // 2. Breath-by-breath PRVC closed-loop pressure regulation
+    let nextPrvcBreathElapsed = state.prvcBreathElapsedSec;
+    let nextRegulatedPip =
+      state.ventMode === 'PRVC'
+        ? state.vitals.regulatedPip
+        : getEffectiveSetPip(effectiveSettings, 'PC');
+    let nextIsPrvcLimited = state.ventMode === 'PRVC' ? state.vitals.isPrvcPressureLimited : false;
+    let nextPrvcLimitedBreaths =
+      state.ventMode === 'PRVC' ? state.prvcLimitedConsecutiveBreaths : 0;
+    let nextPrvcAutoWeaned = state.prvcAutoWeanedSurfactant;
+
+    if (state.ventMode === 'PRVC') {
+      const breathDuration = 60 / Math.max(15, effectiveSettings.rr);
+      nextPrvcBreathElapsed += dt;
+
+      while (nextPrvcBreathElapsed >= breathDuration) {
+        nextPrvcBreathElapsed -= breathDuration;
+        const prevPip = nextRegulatedPip;
+        const prvcResult = computePrvcNextBreath({
+          prevRegulatedPip: prevPip,
+          settings: effectiveSettings,
+          pathology: nextPathology,
+        });
+        nextRegulatedPip = prvcResult.regulatedPip;
+        nextIsPrvcLimited = prvcResult.isPrvcPressureLimited;
+        nextPrvcLimitedBreaths = prvcResult.isPrvcPressureLimited ? nextPrvcLimitedBreaths + 1 : 0;
+
+        if (nextPrvcLimitedBreaths === 2) {
+          extraLogs.push(
+            makeLog(
+              nextElapsed,
+              'alarm',
+              `PRVC: Pressure Limited (VT target ${effectiveSettings.targetVtMl.toFixed(1)} mL not achieved, Max ${prvcResult.maxAllowedPip} cmH2O)`
+            )
+          );
+        }
+
+        // Auto-resolve RDS surfactant surge when PRVC automatically weans PIP down to safe VTe
+        if (
+          state.scenarioId === 'rds_initial' &&
+          nextActiveEvent?.id === 'surfactant_surge' &&
+          nextActiveEvent.resolvedAtSec === null &&
+          prvcResult.regulatedPip < prevPip &&
+          prvcResult.expectedVte / Math.max(0.1, nextPathology.weightKg) <= 6.2
+        ) {
+          const resolvedEvent: ClinicalEventRecord = {
+            ...nextActiveEvent,
+            resolvedAtSec: nextElapsed,
+            resolutionNote: `PRVC 자동 압력 감량(Auto-weaning)으로 흡기압 ${nextRegulatedPip.toFixed(1)} cmH2O · VTe ${(prvcResult.expectedVte / nextPathology.weightKg).toFixed(1)} mL/kg 안정화`,
+          };
+          nextActiveEvent = resolvedEvent;
+          nextEvents = nextEvents.map((ev) => (ev.id === resolvedEvent.id ? resolvedEvent : ev));
+          nextPrvcAutoWeaned = true;
+          extraLogs.push(makeLog(nextElapsed, 'system', resolvedEvent.resolutionNote!));
+        }
+      }
+    } else {
+      nextPrvcBreathElapsed = 0;
+      nextPrvcLimitedBreaths = 0;
+      nextIsPrvcLimited = false;
+    }
+
+    // 3. Step physiology & evaluate IEC 60601-1-8 alarms
+    const prvcAlarmActive =
+      state.ventMode === 'PRVC' && nextIsPrvcLimited && nextPrvcLimitedBreaths >= 2;
+    const nextVitals = stepPhysiology(state.vitals, effectiveSettings, nextPathology, dt, {
+      ventMode: state.ventMode,
+      regulatedPip: nextRegulatedPip,
+      isPrvcPressureLimited: nextIsPrvcLimited,
+    });
+    const evaluated = evaluateDetailedAlarms(nextVitals, nextPathology, prvcAlarmActive);
 
     // 3. Audio Pause 120s countdown & auto-cancel if a NEW 1st-priority alarm appears
     let nextPauseRemaining = Math.max(0, state.audioPauseRemainingSec - dt);
-    if (state.audioPauseRemainingSec > 0) {
+    if (state.audioPauseRemainingSec > 0 && nextSuctionPhase !== 'suction') {
       const hasNewHighAlarm = evaluated.highPriorityKeys.some(
         (key) => !state.highPriorityKeys.includes(key)
       );
@@ -494,11 +912,11 @@ export const useVentilatorStore = create<VentilatorStore>((set, get) => ({
       }
     }
 
-    // 4. Drive Web Audio Engine
+    // 4. Drive Web Audio Engine (alarms suppressed during open suction phase)
     nicuAudioEngine.update({
       vitals: nextVitals,
       priority: evaluated.priority,
-      alarmsPaused: nextPauseRemaining > 0,
+      alarmsPaused: nextPauseRemaining > 0 || nextSuctionPhase === 'suction',
       pulseToneEnabled: state.pulseToneEnabled,
       isRunning: true,
     });
@@ -512,7 +930,9 @@ export const useVentilatorStore = create<VentilatorStore>((set, get) => ({
       const newSample = makeSample(
         flooredSec,
         nextVitals,
-        state.settings,
+        effectiveSettings,
+        nextPathology.weightKg,
+        state.ventMode,
         evaluated.activeAlarms,
         evaluated.priority
       );
@@ -534,11 +954,17 @@ export const useVentilatorStore = create<VentilatorStore>((set, get) => ({
       elapsedSec: nextElapsed,
       pathology: nextPathology,
       vitals: nextVitals,
+      prvcBreathElapsedSec: nextPrvcBreathElapsed,
+      prvcLimitedConsecutiveBreaths: nextPrvcLimitedBreaths,
+      prvcAutoWeanedSurfactant: nextPrvcAutoWeaned,
       activeAlarms: evaluated.activeAlarms,
       alarmPriorities: evaluated.alarmPriorities,
       highPriorityKeys: evaluated.highPriorityKeys,
       alarmPriority: evaluated.priority,
       audioPauseRemainingSec: nextPauseRemaining,
+      o2BoostRemainingSec: nextO2BoostRemaining,
+      suctionPhase: nextSuctionPhase,
+      suctionPhaseRemainingSec: nextSuctionRemaining,
       rdsStabilizedAtSec: nextRdsStabilizedAtSec,
       suddenEventTriggered: nextSuddenEventTriggered,
       activeClinicalEvent: nextActiveEvent,
@@ -848,6 +1274,8 @@ export const useVentilatorStore = create<VentilatorStore>((set, get) => ({
     const scenario = SCENARIOS[state.scenarioId];
     const evaluation = evaluateAarSession({
       scenario,
+      ventMode: state.ventMode,
+      prvcAutoWeanedSurfactant: state.prvcAutoWeanedSurfactant,
       settings: state.settings,
       pathology: state.pathology,
       vitals: state.vitals,

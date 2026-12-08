@@ -1,13 +1,16 @@
-import { useEffect, useRef } from 'react';
-import { useVentilatorStore } from '../store/useVentilatorStore';
-import { clamp } from '../utils/physiologyEngine';
-import { PVLoopCanvas } from './ventilator/PVLoopCanvas';
+import { useEffect, useRef, useState } from 'react';
+import { Activity, GitCommitHorizontal } from 'lucide-react';
+import { useVentilatorStore } from '../../store/useVentilatorStore';
+import { clamp } from '../../utils/physiologyEngine';
+import { PVLoopCanvas } from './PVLoopCanvas';
 
 interface SamplePoint {
   pressure: number;
   flow: number;
   volume: number;
 }
+
+type WaveformViewMode = 'traces3' | 'loops2';
 
 const SWEEP_SECONDS = 8;
 const BUFFER_SIZE = 360;
@@ -23,9 +26,22 @@ const _sampleScratch: SamplePoint = {
   volume: 0,
 };
 
-function computeBreathSampleInto(phaseTime: number, out: SamplePoint): void {
-  const { settings, pathology, vitals } = useVentilatorStore.getState();
-  const { pip, peep, rr, ti } = settings;
+function computeBreathSampleInto(
+  phaseTime: number,
+  out: SamplePoint,
+  latchedPrvcPip: number | null
+): void {
+  const { ventMode, settings, pathology, vitals, suctionPhase } = useVentilatorStore.getState();
+
+  // Circuit open during Suction Support Phase 2
+  if (suctionPhase === 'suction') {
+    out.pressure = 0;
+    out.flow = 0;
+    out.volume = 0;
+    return;
+  }
+
+  const { pcAbovePeep, peep, rr, ti } = settings;
   const { weightKg, compliance, resistance, leakRatio, ettObstruction } = pathology;
 
   const cycleTime = 60 / rr;
@@ -33,7 +49,9 @@ function computeBreathSampleInto(phaseTime: number, out: SamplePoint): void {
   const tCycle = phaseTime % cycleTime;
 
   const tau = Math.max(0.03, compliance * weightKg * 0.001 * resistance);
-  const drivingPressure = Math.max(0, pip - peep);
+  const effectiveSetPip =
+    ventMode === 'PRVC' ? (latchedPrvcPip ?? vitals.regulatedPip) : peep + pcAbovePeep;
+  const drivingPressure = Math.max(0, effectiveSetPip - peep);
   const fillFactor = 1 - Math.exp(-effectiveTi / tau);
   const vti = drivingPressure * (compliance * weightKg) * fillFactor;
   const vte = vti * (1 - leakRatio);
@@ -41,7 +59,6 @@ function computeBreathSampleInto(phaseTime: number, out: SamplePoint): void {
   // Peak inspiratory flow in L/min: (dP / R) * 60
   const peakInspFlow = (drivingPressure / Math.max(40, resistance)) * 60;
   const expTime = Math.max(0.1, cycleTime - effectiveTi);
-
   const asyncLevel = vitals.asynchronyIntensity;
 
   if (tCycle <= effectiveTi) {
@@ -62,7 +79,6 @@ function computeBreathSampleInto(phaseTime: number, out: SamplePoint): void {
       flow += ripple * 1.2 * fight;
     }
 
-    // Volume rises toward VTi
     const inspVolProgress = (1 - Math.exp(-tCycle / tau)) / Math.max(0.05, fillFactor);
     const volume = vti * Math.min(1, inspVolProgress);
 
@@ -72,14 +88,14 @@ function computeBreathSampleInto(phaseTime: number, out: SamplePoint): void {
   } else {
     // Expiratory phase
     const tExp = tCycle - effectiveTi;
-    let pressure = peep + (vitals.measuredPip - peep) * Math.exp(-tExp / 0.06);
+    const peakBreathPip = effectiveSetPip + ettObstruction * 17;
+    let pressure = peep + (peakBreathPip - peep) * Math.exp(-tExp / 0.06);
 
-    // Negative expiratory peak decaying toward 0; high resistance flattens peak and prolongs decay
     const expTau = Math.max(0.05, tau * 1.15);
     const peakExpFlow = -peakInspFlow * (resistance > 150 ? 0.58 : 0.92);
     let flow = peakExpFlow * Math.exp(-tExp / expTau);
 
-    // Spontaneous inspiratory effort notch (-1.5 ~ -3.5 cmH2O) right before mechanical trigger
+    // Spontaneous inspiratory effort notch right before mechanical trigger
     const triggerWindow = Math.min(0.11, expTime * 0.24);
     if (asyncLevel > 0.25 && tExp >= expTime - triggerWindow) {
       const uTrig = clamp((tExp - (expTime - triggerWindow)) / Math.max(0.02, triggerWindow), 0, 1);
@@ -89,7 +105,7 @@ function computeBreathSampleInto(phaseTime: number, out: SamplePoint): void {
       flow += (1.8 + notchDepth * 0.6) * notchShape;
     }
 
-    // Patient-ventilator fighting (Asynchrony > 0.55): mid-expiratory irregular sawtooth flow + pressure spikes
+    // Patient-ventilator fighting: mid-expiratory irregular sawtooth flow + pressure spikes
     const normExp = tExp / expTime;
     if (asyncLevel > 0.55 && normExp > 0.14 && normExp < 0.84) {
       const fight = clamp((asyncLevel - 0.55) / 0.45, 0, 1);
@@ -108,7 +124,6 @@ function computeBreathSampleInto(phaseTime: number, out: SamplePoint): void {
       pressure += spikeAmp * spikePulse * env;
     }
 
-    // Volume descends by VTe; high leak prevents returning to 0 baseline before reset
     const expFraction = (1 - Math.exp(-tExp / expTau)) / Math.max(0.2, 1 - Math.exp(-expTime / expTau));
     const clampedExpFrac = Math.min(1, expFraction);
     const residualLeakVolume = vti * leakRatio;
@@ -132,33 +147,34 @@ interface TraceSpec {
   zeroLine?: number;
 }
 
+// Authentic Getinge Servo-n waveform color palette
 const TRACES: TraceSpec[] = [
   {
     key: 'pressure',
-    title: 'Pressure (P-t)',
-    unit: 'cmH2O',
-    color: '#fbbf24',
-    fillColor: 'rgba(251, 191, 36, 0.14)',
+    title: 'Pressure',
+    unit: 'cmH₂O',
+    color: '#facc15',
+    fillColor: 'rgba(250, 204, 21, 0.14)',
     minVal: -2,
     maxVal: 42,
     zeroLine: 0,
   },
   {
     key: 'flow',
-    title: 'Flow (F-t)',
+    title: 'Flow',
     unit: 'L/min',
-    color: '#34d399',
-    fillColor: 'rgba(52, 211, 153, 0.12)',
+    color: '#22d3ee',
+    fillColor: 'rgba(34, 211, 238, 0.13)',
     minVal: -18,
     maxVal: 18,
     zeroLine: 0,
   },
   {
     key: 'volume',
-    title: 'Volume (V-t)',
+    title: 'Volume',
     unit: 'mL',
-    color: '#38bdf8',
-    fillColor: 'rgba(56, 189, 248, 0.14)',
+    color: '#3b82f6',
+    fillColor: 'rgba(59, 130, 246, 0.15)',
     minVal: 0,
     maxVal: 26,
   },
@@ -205,12 +221,18 @@ function drawWaveformSegment(
   ctx.fill();
 }
 
-export function WaveformPanel() {
+export function ServoNWaveformArea() {
+  const [viewMode, setViewMode] = useState<WaveformViewMode>('traces3');
+  const ventMode = useVentilatorStore((s) => s.ventMode);
+  const regulatedPip = useVentilatorStore((s) => s.vitals.regulatedPip);
+  const targetVtMl = useVentilatorStore((s) => s.settings.targetVtMl);
+  const upperPressureLimit = useVentilatorStore((s) => s.settings.upperPressureLimit);
+  const suctionPhase = useVentilatorStore((s) => s.suctionPhase);
   const canvasRefs = useRef<(HTMLCanvasElement | null)[]>([null, null, null]);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    // Fixed-length Float32Array ring buffers to eliminate V8 GC spikes
+    // Fixed-length Float32Array ring buffers (Zero-Allocation per frame)
     const pressureBuffer = new Float32Array(BUFFER_SIZE);
     pressureBuffer.fill(useVentilatorStore.getState().settings.peep);
     const flowBuffer = new Float32Array(BUFFER_SIZE);
@@ -221,7 +243,6 @@ export function WaveformPanel() {
       volumeBuffer,
     ];
 
-    // 30-frame rolling window for adaptive 30fps throttling on low-end GPUs/CPUs
     const frameTimes = new Float32Array(FPS_WINDOW_SIZE);
     frameTimes.fill(16.67);
     let frameTimeIdx = 0;
@@ -236,6 +257,9 @@ export function WaveformPanel() {
     const sampleStep = SWEEP_SECONDS / BUFFER_SIZE;
     let currentDpr = Math.min(window.devicePixelRatio || 1, 1.5);
     let prevEpoch = useVentilatorStore.getState().sessionEpoch;
+    let prevVentMode = useVentilatorStore.getState().ventMode;
+    let prevTCycle = 0;
+    let latchedPrvcPip = useVentilatorStore.getState().vitals.regulatedPip;
     let rafId = 0;
     let isDisposed = false;
 
@@ -269,7 +293,6 @@ export function WaveformPanel() {
       lastFrameTime = now;
       const dt = Math.min(Math.max(rawDeltaMs / 1000, 0), 0.1);
 
-      // Update 30-frame average frame time (ignore tab-switch spikes >= 250ms)
       if (rawDeltaMs > 0 && rawDeltaMs < 250) {
         frameTimeSum -= frameTimes[frameTimeIdx];
         frameTimes[frameTimeIdx] = rawDeltaMs;
@@ -286,9 +309,11 @@ export function WaveformPanel() {
 
       const storeState = useVentilatorStore.getState();
 
-      // Reset ring buffers cleanly on scenario change / reset without React re-render
       if (storeState.sessionEpoch !== prevEpoch) {
         prevEpoch = storeState.sessionEpoch;
+        prevVentMode = storeState.ventMode;
+        latchedPrvcPip = storeState.vitals.regulatedPip;
+        prevTCycle = 0;
         pressureBuffer.fill(storeState.settings.peep);
         flowBuffer.fill(0);
         volumeBuffer.fill(0);
@@ -298,12 +323,23 @@ export function WaveformPanel() {
         lastDrawTime = 0;
       }
 
+      if (storeState.ventMode !== prevVentMode) {
+        prevVentMode = storeState.ventMode;
+        latchedPrvcPip = storeState.vitals.regulatedPip;
+      }
+
       if (storeState.isRunning) {
+        const cycleTime = 60 / Math.max(15, storeState.settings.rr);
         sampleAccumulator += dt;
         while (sampleAccumulator >= sampleStep) {
           simTime += sampleStep;
           sampleAccumulator -= sampleStep;
-          computeBreathSampleInto(simTime, _sampleScratch);
+          const tCycle = simTime % cycleTime;
+          if (tCycle < prevTCycle) {
+            latchedPrvcPip = storeState.vitals.regulatedPip;
+          }
+          prevTCycle = tCycle;
+          computeBreathSampleInto(simTime, _sampleScratch, latchedPrvcPip);
           pressureBuffer[writeIdx] = _sampleScratch.pressure;
           flowBuffer[writeIdx] = _sampleScratch.flow;
           volumeBuffer[writeIdx] = _sampleScratch.volume;
@@ -311,12 +347,11 @@ export function WaveformPanel() {
         }
       }
 
-      // Adaptive FPS throttling: when 30-frame average > 28ms, limit 2D redraws to ~30fps
       const shouldDraw = !isThrottled30Fps || now - lastDrawTime >= THROTTLED_DRAW_INTERVAL_MS;
       if (shouldDraw) {
         lastDrawTime = now;
         const dpr = currentDpr;
-        const padLeft = 36 * dpr;
+        const padLeft = 34 * dpr;
         const padRight = 10 * dpr;
         const padTop = 10 * dpr;
         const padBottom = 10 * dpr;
@@ -326,6 +361,9 @@ export function WaveformPanel() {
           const trace = TRACES[idx];
           const canvas = canvasRefs.current[idx];
           if (!canvas) continue;
+          const rect = canvas.getBoundingClientRect();
+          if (rect.width === 0 || rect.height === 0) continue;
+
           const ctx = canvas.getContext('2d');
           if (!ctx) continue;
 
@@ -335,12 +373,18 @@ export function WaveformPanel() {
 
           const plotW = Math.max(10, w - padLeft - padRight);
           const plotH = Math.max(10, h - padTop - padBottom);
-          const invRange = 1 / (trace.maxVal - trace.minVal);
+          const dynamicMaxVal =
+            trace.key === 'volume' &&
+            (storeState.vitals.vte > 22 ||
+              (storeState.ventMode === 'PRVC' && storeState.settings.targetVtMl > 22))
+              ? 42
+              : trace.maxVal;
+          const invRange = 1 / (dynamicMaxVal - trace.minVal);
 
           ctx.clearRect(0, 0, w, h);
 
-          // Background grid
-          ctx.strokeStyle = 'rgba(148, 163, 184, 0.1)';
+          // Servo-n subtle dark grid
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.09)';
           ctx.lineWidth = 1;
           for (let i = 0; i <= 4; i++) {
             const y = padTop + (plotH * i) / 4;
@@ -357,11 +401,10 @@ export function WaveformPanel() {
             ctx.stroke();
           }
 
-          // Zero baseline for flow
           if (trace.zeroLine !== undefined) {
             const normZero = (trace.zeroLine - trace.minVal) * invRange;
             const yZero = padTop + plotH * (1 - clamp(normZero, 0, 1));
-            ctx.strokeStyle = 'rgba(148, 163, 184, 0.3)';
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
             ctx.setLineDash([4 * dpr, 4 * dpr]);
             ctx.beginPath();
             ctx.moveTo(padLeft, yZero);
@@ -370,19 +413,50 @@ export function WaveformPanel() {
             ctx.setLineDash([]);
           }
 
-          // Y-axis labels
+          // Y-axis scale labels
           ctx.fillStyle = '#64748b';
-          ctx.font = `${10 * dpr}px ui-monospace, SFMono-Regular, monospace`;
+          ctx.font = `${9.5 * dpr}px ui-monospace, SFMono-Regular, monospace`;
           ctx.textAlign = 'right';
-          ctx.fillText(String(trace.maxVal), padLeft - 5 * dpr, padTop + 8 * dpr);
+          ctx.fillText(String(dynamicMaxVal), padLeft - 5 * dpr, padTop + 8 * dpr);
           ctx.fillText(
-            trace.zeroLine !== undefined ? '0' : String(Math.round((trace.maxVal + trace.minVal) / 2)),
+            trace.zeroLine !== undefined ? '0' : String(Math.round((dynamicMaxVal + trace.minVal) / 2)),
             padLeft - 5 * dpr,
             padTop + plotH / 2 + 3 * dpr
           );
           ctx.fillText(String(trace.minVal), padLeft - 5 * dpr, h - padBottom);
 
-          // Draw sweep waveform with erase gap ahead of writeIdx
+          // PRVC reference lines: Max Allowed PIP on Pressure trace & Target VT on Volume trace
+          if (storeState.ventMode === 'PRVC') {
+            if (trace.key === 'pressure') {
+              const prvcMaxPip = Math.max(8, storeState.settings.upperPressureLimit - 5);
+              const normMax = (prvcMaxPip - trace.minVal) * invRange;
+              if (normMax >= 0 && normMax <= 1) {
+                const yLimit = padTop + plotH * (1 - normMax);
+                ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)';
+                ctx.lineWidth = 1 * dpr;
+                ctx.setLineDash([5 * dpr, 4 * dpr]);
+                ctx.beginPath();
+                ctx.moveTo(padLeft, yLimit);
+                ctx.lineTo(w - padRight, yLimit);
+                ctx.stroke();
+                ctx.setLineDash([]);
+              }
+            } else if (trace.key === 'volume') {
+              const normVt = (storeState.settings.targetVtMl - trace.minVal) * invRange;
+              if (normVt >= 0 && normVt <= 1) {
+                const yTarget = padTop + plotH * (1 - normVt);
+                ctx.strokeStyle = 'rgba(34, 211, 238, 0.6)';
+                ctx.lineWidth = 1.2 * dpr;
+                ctx.setLineDash([5 * dpr, 4 * dpr]);
+                ctx.beginPath();
+                ctx.moveTo(padLeft, yTarget);
+                ctx.lineTo(w - padRight, yTarget);
+                ctx.stroke();
+                ctx.setLineDash([]);
+              }
+            }
+          }
+
           const data = traceBuffers[idx];
           const baselineNorm = ((trace.zeroLine ?? trace.minVal) - trace.minVal) * invRange;
           const baselineY = padTop + plotH * (1 - clamp(baselineNorm, 0, 1));
@@ -469,36 +543,109 @@ export function WaveformPanel() {
   return (
     <div
       ref={containerRef}
-      className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-hidden bg-[#050a12] p-2 md:flex-row"
+      className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[#0b0f14] p-1.5"
     >
-      {/* Left 72%: 3 Time Waveforms (P-t, F-t, V-t) */}
-      <div className="flex min-h-0 w-full flex-1 flex-col gap-1.5 md:w-[72%] md:flex-none">
-        {TRACES.map((trace, idx) => (
-          <div
-            key={trace.key}
-            className="relative flex-1 overflow-hidden rounded-lg border border-slate-800/90 bg-[#08101c]"
+      {/* Top-right Servo-n Waveform View Switcher Tabs */}
+      <div className="mb-1 flex items-center justify-between px-1">
+        <div className="flex items-center gap-2 text-[10px] text-slate-400">
+          <span className="font-mono uppercase tracking-wider text-slate-500">
+            8s Sweep · Real-time Mechanics
+          </span>
+          {suctionPhase === 'suction' && (
+            <span className="animate-pulse rounded border border-amber-400/70 bg-amber-950/70 px-1.5 py-0.5 font-semibold text-amber-300">
+              회로 개방 (Suction Open)
+            </span>
+          )}
+        </div>
+
+        <div
+          className="inline-flex rounded border border-slate-700/80 bg-[#101620] p-0.5 text-[10px]"
+          role="tablist"
+          aria-label="파형 화면 전환"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'traces3'}
+            onClick={() => setViewMode('traces3')}
+            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold transition ${
+              viewMode === 'traces3'
+                ? 'bg-sky-600 text-white shadow-xs'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
           >
-            <div className="pointer-events-none absolute left-11 top-1.5 z-10 flex items-center gap-1.5 text-[11px]">
-              <span
-                className="inline-block h-2 w-2 rounded-full"
-                style={{ backgroundColor: trace.color }}
-              />
-              <span className="font-semibold text-slate-200">{trace.title}</span>
-              <span className="text-slate-400">({trace.unit})</span>
-            </div>
-            <canvas
-              ref={(el) => {
-                canvasRefs.current[idx] = el;
-              }}
-              className="block h-full w-full"
-            />
-          </div>
-        ))}
+            <Activity className="h-3 w-3" />
+            3파형 기본
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'loops2'}
+            onClick={() => setViewMode('loops2')}
+            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold transition ${
+              viewMode === 'loops2'
+                ? 'bg-sky-600 text-white shadow-xs'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <GitCommitHorizontal className="h-3 w-3" />
+            2파형 + P-V 루프
+          </button>
+        </div>
       </div>
 
-      {/* Right 28%: Real-time Pressure-Volume (P-V) Loop */}
-      <div className="h-44 w-full shrink-0 md:h-auto md:w-[28%]">
-        <PVLoopCanvas />
+      {/* Main Waveform + Optional P-V Loop Split */}
+      <div className="flex min-h-0 flex-1 gap-1.5">
+        <div
+          className={`flex min-h-0 flex-col gap-1 ${
+            viewMode === 'loops2' ? 'w-[58%]' : 'w-full'
+          }`}
+        >
+          {TRACES.map((trace, idx) => {
+            const hiddenInLoops = viewMode === 'loops2' && trace.key === 'volume';
+            return (
+              <div
+                key={trace.key}
+                className={`relative flex-1 overflow-hidden rounded border border-slate-800/90 bg-[#0d131c] ${
+                  hiddenInLoops ? 'hidden' : 'block'
+                }`}
+              >
+                <div className="pointer-events-none absolute left-10 top-1 z-10 flex items-center gap-1.5 text-[11px]">
+                  <span
+                    className="inline-block h-2 w-2 rounded-full"
+                    style={{ backgroundColor: trace.color }}
+                  />
+                  <span className="font-bold tracking-wide" style={{ color: trace.color }}>
+                    {trace.title}
+                  </span>
+                  <span className="text-[10px] text-slate-400">{trace.unit}</span>
+                  {ventMode === 'PRVC' && trace.key === 'pressure' && (
+                    <span className="ml-1 rounded border border-amber-400/40 bg-amber-950/60 px-1.5 py-0.2 font-mono text-[9.5px] font-semibold text-amber-200">
+                      Reg {regulatedPip.toFixed(1)} · Max {Math.max(8, upperPressureLimit - 5)}
+                    </span>
+                  )}
+                  {ventMode === 'PRVC' && trace.key === 'volume' && (
+                    <span className="ml-1 rounded border border-cyan-400/40 bg-cyan-950/60 px-1.5 py-0.2 font-mono text-[9.5px] font-semibold text-cyan-200">
+                      Target VT {targetVtMl.toFixed(1)} mL
+                    </span>
+                  )}
+                </div>
+                <canvas
+                  ref={(el) => {
+                    canvasRefs.current[idx] = el;
+                  }}
+                  className="block h-full w-full"
+                />
+              </div>
+            );
+          })}
+        </div>
+
+        {viewMode === 'loops2' && (
+          <div className="min-h-0 w-[42%]">
+            <PVLoopCanvas />
+          </div>
+        )}
       </div>
     </div>
   );

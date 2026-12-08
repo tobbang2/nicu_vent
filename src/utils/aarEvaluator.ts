@@ -1,3 +1,4 @@
+import { getEffectiveSetPip } from './physiologyEngine';
 import {
   AarChecklistItem,
   AarDomainScore,
@@ -12,6 +13,7 @@ import {
   SessionHistory,
   SessionSettingChange,
   SessionVitalSample,
+  VentilationMode,
   VentilatorSettings,
 } from '../types/ventilator';
 
@@ -78,6 +80,8 @@ function coalesceSettingChanges(changes: SessionSettingChange[]): SessionSetting
 
 export function evaluateAarSession(params: {
   scenario: ScenarioDefinition;
+  ventMode: VentilationMode;
+  prvcAutoWeanedSurfactant?: boolean;
   settings: VentilatorSettings;
   pathology: PathologyState;
   vitals: PhysiologyVitals;
@@ -88,6 +92,8 @@ export function evaluateAarSession(params: {
 }): AarEvaluation {
   const {
     scenario,
+    ventMode,
+    prvcAutoWeanedSurfactant = false,
     settings,
     pathology,
     vitals,
@@ -98,6 +104,8 @@ export function evaluateAarSession(params: {
   } = params;
   const { targets } = scenario;
   const samples = sessionHistory.samples;
+  const prvcSamples = samples.filter((s) => s.ventMode === 'PRVC');
+  const usedPrvc = ventMode === 'PRVC' || prvcSamples.length > 0;
 
   // =========================================================================
   // 1. 위기 및 돌발 이벤트 대응 신속성 (30점)
@@ -109,7 +117,8 @@ export function evaluateAarSession(params: {
     const firstVentAdjust = sessionHistory.settingChanges.find(
       (c) =>
         (c.key === 'peep' && c.newValue >= 6) ||
-        (c.key === 'pip' && c.newValue >= 18) ||
+        (c.key === 'pcAbovePeep' && c.newValue >= 13) ||
+        (c.key === 'targetVtMl' && c.newValue >= pathology.weightKg * 4.0) ||
         (c.key === 'fio2' && c.newValue >= 0.35)
     );
     const firstStableSample = samples.find((s) => s.spo2 >= 90);
@@ -338,6 +347,26 @@ export function evaluateAarSession(params: {
   ];
 
   const actionChecklist: AarChecklistItem[] = [];
+  const targetVtPerKg = settings.targetVtMl / Math.max(0.1, pathology.weightKg);
+  const prvcSafeTargetRatio =
+    prvcSamples.length > 0
+      ? prvcSamples.filter((s) => s.targetVtMlPerKg >= 4.0 && s.targetVtMlPerKg <= 6.0).length /
+        prvcSamples.length
+      : targetVtPerKg >= 4.0 && targetVtPerKg <= 6.0
+        ? 1
+        : 0;
+  const prvcVtAdequate =
+    targetVtPerKg >= 4.0 && targetVtPerKg <= 6.0 && prvcSafeTargetRatio >= 0.6;
+
+  if (usedPrvc) {
+    actionChecklist.push({
+      label: 'PRVC 목표 일회호흡량 설정 적정성 (VT 4.0~6.0 mL/kg)',
+      passed: prvcVtAdequate,
+      actual: `${settings.targetVtMl.toFixed(1)} mL (${targetVtPerKg.toFixed(1)} mL/kg)`,
+      target: '4.0~6.0 mL/kg',
+    });
+  }
+
   if (scenario.id === 'rds_initial') {
     const hadSurfactantEvent = sessionHistory.events.some((e) => e.id === 'surfactant_surge');
     const resolvedSurfactant = sessionHistory.events.some(
@@ -350,12 +379,22 @@ export function evaluateAarSession(params: {
       target: '6~7 cmH2O',
     });
     if (hadSurfactantEvent) {
-      actionChecklist.push({
-        label: '서팩턴트 효과 후 PIP 하향(Weaning)',
-        passed: resolvedSurfactant && vitals.vtePerKg <= 6.5,
-        actual: `PIP ${settings.pip} · VTe ${vitals.vtePerKg.toFixed(1)} mL/kg`,
-        target: 'VTe 4.0~6.0 mL/kg 유지',
-      });
+      if (prvcAutoWeanedSurfactant || (ventMode === 'PRVC' && resolvedSurfactant)) {
+        actionChecklist.push({
+          label: '서팩턴트 효과 후 PRVC 자동 압력 감량(Auto-weaning)',
+          passed: resolvedSurfactant && vitals.vtePerKg <= 6.5,
+          actual: `Reg PIP ${vitals.regulatedPip.toFixed(1)} cmH2O · VTe ${vitals.vtePerKg.toFixed(1)} mL/kg`,
+          target: '자동 감량으로 VTe 4.0~6.0 mL/kg 유지',
+        });
+      } else {
+        const effectiveSetPip = getEffectiveSetPip(settings, ventMode, vitals.regulatedPip);
+        actionChecklist.push({
+          label: '서팩턴트 효과 후 PC above PEEP 하향(Weaning)',
+          passed: resolvedSurfactant && vitals.vtePerKg <= 6.5,
+          actual: `ΔP ${settings.pcAbovePeep} (Ppeak ${effectiveSetPip.toFixed(1)}) · VTe ${vitals.vtePerKg.toFixed(1)} mL/kg`,
+          target: 'VTe 4.0~6.0 mL/kg 유지',
+        });
+      }
     }
   } else if (scenario.id === 'ett_obstruction') {
     const suctions = performedActions.filter((a) => a.action === 'ett_suction');
@@ -508,6 +547,23 @@ export function evaluateAarSession(params: {
 
   const clinicalFeedback: string[] = [scenario.clinicalRationale];
 
+  if (usedPrvc) {
+    if (prvcVtAdequate) {
+      clinicalFeedback.push(
+        `PRVC 모드에서 목표 일회호흡량(VT)을 ${settings.targetVtMl.toFixed(1)} mL (${targetVtPerKg.toFixed(1)} mL/kg)로 신생아 폐보호 범위(4.0~6.0 mL/kg)에 맞춰 적절히 유지했습니다.`
+      );
+    } else {
+      clinicalFeedback.push(
+        `PRVC 모드 운용 중 목표 VT(${targetVtPerKg.toFixed(1)} mL/kg)가 적정 폐보호 기준(4.0~6.0 mL/kg)을 벗어난 구간이 있었습니다. 환아 체중에 맞는 4.0~6.0 mL/kg 목표 설정이 중요합니다.`
+      );
+    }
+    if (prvcAutoWeanedSurfactant) {
+      clinicalFeedback.push(
+        '서팩턴트 효과로 폐순응도가 상승한 직후 PRVC의 자동 압력 감량(Auto-weaning)이 성공적으로 작동하여, 흡기압을 호흡마다 단계적으로 낮추며 용적손상(Volutrauma)을 효과적으로 예방했습니다.'
+      );
+    }
+  }
+
   if (!spo2Pass) {
     clinicalFeedback.push(
       vitals.spo2 > 95
@@ -517,7 +573,9 @@ export function evaluateAarSession(params: {
   }
   if (!vtePass) {
     clinicalFeedback.push(
-      `최종 VTe가 ${vitals.vtePerKg.toFixed(2)} mL/kg입니다. 신생아 폐보호 환기 기준(4~6 mL/kg)에 맞춰 PIP 또는 기도저항/누출을 교정하세요.`
+      ventMode === 'PRVC'
+        ? `최종 VTe가 ${vitals.vtePerKg.toFixed(2)} mL/kg입니다. PRVC 목표 VT(4~6 mL/kg), Pmax 상한 압력 제한 및 기도저항/누출 상태를 점검하세요.`
+        : `최종 VTe가 ${vitals.vtePerKg.toFixed(2)} mL/kg입니다. 신생아 폐보호 환기 기준(4~6 mL/kg)에 맞춰 PC above PEEP 또는 기도저항/누출을 교정하세요.`
     );
   }
   if (!pipPass || pathology.ettObstruction > 0.25) {
